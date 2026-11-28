@@ -267,6 +267,24 @@ def wait_warp(timeout: int = 100) -> bool:
     return warp_up()
 
 
+def rotate_warp() -> None:
+    """YouTube sometimes 403s the video data for the WARP exit this instance got. Ask warp.sh for a new
+    WARP account (new exit IP) and wait for the tunnel to verify again."""
+    try:
+        os.makedirs("/tmp/warp", exist_ok=True)
+        open("/tmp/warp/rotate", "w").close()
+        try:
+            os.remove("/tmp/warp/ok")
+        except OSError:
+            pass
+        _warp_cache[0] = 0
+        log.info("WARP rotate requested")
+        _time.sleep(6)
+        log.info("WARP after rotate: %s", "up" if wait_warp(150) else "NOT up")
+    except Exception:
+        log.exception("rotate_warp failed")
+
+
 def warp_up() -> bool:
     """True if the local WARP SOCKS port is open (cached 15s)."""
     import socket
@@ -479,33 +497,37 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
         outtmpl = os.path.join(tmp, "video.%(ext)s")
         done = False
         if YT_RE.search(url) and (warp_up() or wait_warp()):
-            _t0 = _time.time()
-            try:
-                fmt, known = pick_youtube_format(url)
-                if known and not fmt:
-                    log.info("youtube video over the 50MB cap, trying link fallback: %s", url)
-                    fmt, known = pick_youtube_format(url, yt_link_budget() or 1)
+            for attempt in range(3):
+                _t0 = _time.time()
+                try:
+                    fmt, known = pick_youtube_format(url)
                     if known and not fmt:
-                        shutil.rmtree(tmp, ignore_errors=True)
-                        return None, "too_big"
-                wopts = ydl_opts_warp(outtmpl)
-                if fmt:
-                    wopts["format"] = fmt
-                with yt_dlp.YoutubeDL(wopts) as ydl:
-                    ydl.download([url])
-                done = any(f.startswith("video.") for f in os.listdir(tmp))
-            except Exception:
-                log.exception("youtube via WARP failed, falling back to direct: %s", url)
-            log.info("youtube via WARP %s in %.1fs", "ok" if done else "FAILED", _time.time() - _t0)
-            if not done:
-                threading.Thread(target=warp_probe, args=("after-fail",), daemon=True).start()
-            _warp_stats[0 if done else 1] += 1
-            if not done:
+                        log.info("youtube video over the 50MB cap, trying link fallback: %s", url)
+                        fmt, known = pick_youtube_format(url, yt_link_budget() or 1)
+                        if known and not fmt:
+                            shutil.rmtree(tmp, ignore_errors=True)
+                            return None, "too_big"
+                    wopts = ydl_opts_warp(outtmpl)
+                    if fmt:
+                        wopts["format"] = fmt
+                    with yt_dlp.YoutubeDL(wopts) as ydl:
+                        ydl.download([url])
+                    done = any(f.startswith("video.") for f in os.listdir(tmp))
+                except Exception:
+                    log.exception("youtube via WARP failed (attempt %d): %s", attempt + 1, url)
+                log.info("youtube via WARP %s in %.1fs (attempt %d)", "ok" if done else "FAILED", _time.time() - _t0, attempt + 1)
+                _warp_stats[0 if done else 1] += 1
+                if done:
+                    break
                 for f in os.listdir(tmp):
                     try:
                         os.remove(os.path.join(tmp, f))
                     except OSError:
                         pass
+                if attempt < 2:
+                    rotate_warp()
+            if not done:
+                threading.Thread(target=warp_probe, args=("after-fail",), daemon=True).start()
         if not done:
             with yt_dlp.YoutubeDL(ydl_opts(outtmpl)) as ydl:
                 ydl.download([url])

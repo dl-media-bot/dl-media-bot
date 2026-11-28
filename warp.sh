@@ -28,7 +28,10 @@ while true; do
   done
   if [ $ok = 1 ]; then
     fails=0
-    while probe || { sleep 5; probe; }; do sleep 60; done
+    while probe || { sleep 5; probe; }; do
+      for i in $(seq 30); do [ -f $D/rotate ] && break; sleep 2; done
+      if [ -f $D/rotate ]; then rm -f $D/rotate wp.base; echo "WARP rotate requested, registering a new account"; break; fi
+    done
     rm -f $D/ok; echo "WARP tunnel stopped passing traffic, reconnecting"
   else
     fails=$((fails+1)); echo "WARP: no endpoint worked (round $fails), re-registering"
