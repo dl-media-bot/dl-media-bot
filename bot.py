@@ -25,6 +25,16 @@ log = logging.getLogger("social-dl-bot")
 # rolling download stats for the monitoring endpoint
 import collections, time as _time
 _dl_events = collections.deque(maxlen=500)  # (ts, ok:bool, platform:str)
+_send_events = collections.deque(maxlen=500)  # (ts, ok:bool, MB)
+
+
+def _sent(ok: bool, path: str) -> None:
+    try:
+        mb = round(os.path.getsize(path) / 1048576, 1)
+    except Exception:
+        mb = 0
+    _send_events.append((_time.time(), ok, mb))
+    log.info("telegram send %s: %.1fMB", "OK" if ok else "FAILED", mb)
 
 
 def _record(ok: bool, platform: str) -> None:
@@ -39,7 +49,9 @@ def _stats() -> dict:
                 "fail_platforms": sorted({e[2] for e in ev if not e[1]})}
     return {"ok": True, "uptime_min": round((now - _START_TS) / 60, 1),
             "warp_up": warp_up(), "yt_warp_ok": _warp_stats[0], "yt_warp_fail": _warp_stats[1],
-            "last_30m": window(1800), "last_6h": window(21600)}
+            "last_30m": window(1800), "last_6h": window(21600),
+            "sent_ok": sum(1 for e in _send_events if e[1]), "sent_failed": sum(1 for e in _send_events if not e[1]),
+            "last_sent_mb": [e[2] for e in list(_send_events)[-5:] if e[1]]}
 
 _START_TS = _time.time()
 _warp_stats = [0, 0]  # youtube downloads via WARP: [success, failed->fell back to direct]
@@ -699,8 +711,10 @@ async def handle_music(update: Update, url: str) -> None:
         with open(path, "rb") as f:
             await update.message.reply_audio(audio=f, title=info["title"], performer=info["artist"] or None,
                                              duration=info.get("duration"), caption=MSG_MUSIC_NOTE.format(src=src))
+        _sent(True, path)
         await status.delete()
     except Exception:
+        _sent(False, path)
         log.exception("music send failed")
         await status.edit_text(MSG_MUSIC_FAIL)
     finally:
@@ -752,8 +766,10 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         else:
             with open(path, "rb") as f:
                 await update.message.reply_video(video=f, supports_streaming=True)
+        _sent(True, path)
         await status.delete()
     except Exception:
+        _sent(False, path)
         log.exception("send failed")
         await status.edit_text(MSG_FAIL)
     finally:
