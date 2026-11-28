@@ -793,7 +793,10 @@ def run_health_server() -> None:
                         t0 = _time.time()
                         _selftest["r"] = {"running": True, "url": u}
                         try:
-                            p, e = download_and_prepare(u)
+                            if SPOTIFY_RE.search(u) or ANGHAMI_RE.search(u):
+                                p, _i, e = download_music(u)
+                            else:
+                                p, e = download_and_prepare(u)
                             _selftest["r"] = {"done": True, "url": u, "size": (os.path.getsize(p) if p else None),
                                               "err": e, "secs": round(_time.time() - t0, 1)}
                             if p:
