@@ -42,6 +42,7 @@ def _stats() -> dict:
             "last_30m": window(1800), "last_6h": window(21600)}
 
 _START_TS = _time.time()
+_selftest: dict = {}
 _warp_stats = [0, 0]  # youtube downloads via WARP: [success, failed->fell back to direct]
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -778,6 +779,29 @@ def run_health_server() -> None:
             if self.path.startswith("/bot-stats-8bad075aeeda65e5ec15a9ea05fd47a0"):
                 import json as _json
                 body = _json.dumps(_stats()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            sk = os.environ.get("SELFTEST_KEY")
+            if sk and self.path.startswith("/selftest-" + sk):
+                import json as _json, urllib.parse as _up
+                q = _up.parse_qs(_up.urlparse(self.path).query)
+                if q.get("u"):
+                    def _run(u=q["u"][0]):
+                        t0 = _time.time()
+                        _selftest["r"] = {"running": True, "url": u}
+                        try:
+                            p, e = download_and_prepare(u)
+                            _selftest["r"] = {"done": True, "url": u, "size": (os.path.getsize(p) if p else None),
+                                              "err": e, "secs": round(_time.time() - t0, 1)}
+                            if p:
+                                shutil.rmtree(os.path.dirname(p), ignore_errors=True)
+                        except Exception as ex:
+                            _selftest["r"] = {"done": True, "url": u, "exc": str(ex)[:200]}
+                    threading.Thread(target=_run, daemon=True).start()
+                body = _json.dumps(_selftest.get("r", {})).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
