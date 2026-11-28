@@ -37,8 +37,25 @@ def _sent(ok: bool, path: str) -> None:
     log.info("telegram send %s: %.1fMB", "OK" if ok else "FAILED", mb)
 
 
+_SALT = os.urandom(16)  # random per process: hashes can't be reversed or linked across restarts
+_users_all = set()
+_users_day = {}  # "YYYY-MM-DD" (UTC) -> set of hashes, last 7 days kept
+_plat_totals = collections.defaultdict(lambda: [0, 0])  # platform -> [ok, failed] since start
+
+
+def _seen_user(uid) -> None:
+    import hashlib
+    h = hashlib.sha256(_SALT + str(uid).encode()).hexdigest()[:16]
+    _users_all.add(h)
+    day = _time.strftime("%Y-%m-%d", _time.gmtime())
+    _users_day.setdefault(day, set()).add(h)
+    for d in sorted(_users_day)[:-7]:
+        _users_day.pop(d, None)
+
+
 def _record(ok: bool, platform: str) -> None:
     _dl_events.append((_time.time(), ok, platform))
+    _plat_totals[platform][0 if ok else 1] += 1
 
 
 def _stats() -> dict:
@@ -51,7 +68,10 @@ def _stats() -> dict:
             "warp_up": warp_up(), "yt_warp_ok": _warp_stats[0], "yt_warp_fail": _warp_stats[1],
             "last_30m": window(1800), "last_6h": window(21600),
             "sent_ok": sum(1 for e in _send_events if e[1]), "sent_failed": sum(1 for e in _send_events if not e[1]),
-            "last_sent_mb": [e[2] for e in list(_send_events)[-5:] if e[1]]}
+            "last_sent_mb": [e[2] for e in list(_send_events)[-5:] if e[1]],
+            "distinct_users_since_start": len(_users_all),
+            "distinct_users_by_day_utc": {d: len(v) for d, v in sorted(_users_day.items())},
+            "platform_totals_since_start": {k: {"ok": v[0], "failed": v[1]} for k, v in sorted(_plat_totals.items())}}
 
 _START_TS = _time.time()
 _warp_stats = [0, 0]  # youtube downloads via WARP: [success, failed->fell back to direct]
@@ -732,6 +752,10 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text(MSG_UNSUPPORTED)
         return
 
+    try:
+        _seen_user(update.effective_user.id)
+    except Exception:
+        pass
     if SPOTIFY_RE.search(supported) or ANGHAMI_RE.search(supported):
         await handle_music(update, supported)
         return
