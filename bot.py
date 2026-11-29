@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as HTTPServer
 
 import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
@@ -203,38 +203,52 @@ def _is_video_file(path: str) -> bool:
     return h[4:8] == b"ftyp" or h[:4] == b"\x1a\x45\xdf\xa3"
 
 
-def _slideshow_sources_tikwm(url: str):
+def _px(via_warp: bool):
+    return {"https": WARP_PROXY, "http": WARP_PROXY} if via_warp else None
+
+
+def _slideshow_sources_tikwm(url: str, via_warp: bool = False):
     from curl_cffi import requests as creq
+    tag = "warp" if via_warp else "direct"
     try:
         api = "https://www.tikwm.com/api/?url=" + urllib.parse.quote(url, safe="") + "&hd=1"
-        r = creq.get(api, impersonate="chrome", timeout=45)
-        d = r.json()
+        r = creq.get(api, impersonate="chrome", timeout=45, proxies=_px(via_warp))
+        try:
+            d = r.json()
+        except Exception:
+            log.warning("tikwm %s: HTTP %s non-JSON (%d bytes): %r", tag, r.status_code, len(r.content), r.text[:80])
+            return [], None
     except Exception as e:
-        log.warning("tikwm slideshow lookup failed: %s", str(e)[:120])
+        log.warning("tikwm %s lookup failed: %s", tag, str(e)[:120])
         return [], None
     data = d.get("data") or {}
     if d.get("code") != 0 or not data.get("images"):
+        log.warning("tikwm %s: code=%s msg=%s images=%s", tag, d.get("code"), str(d.get("msg"))[:80], len(data.get("images") or []))
         return [], None
     return list(data["images"]), data.get("music") or (data.get("music_info") or {}).get("play")
 
 
-def _slideshow_sources_ssstik(url: str):
+def _slideshow_sources_ssstik(url: str, via_warp: bool = False):
     """ssstik returns the photo(s) as image links and the sound as a /ssstik/m/ link."""
     from curl_cffi import requests as creq
+    tag = "warp" if via_warp else "direct"
     try:
-        s = creq.Session(impersonate="chrome")
+        s = creq.Session(impersonate="chrome", proxies=_px(via_warp))
         home = s.get("https://ssstik.io/", timeout=30)
         m = (re.search(r's_tt\s*=\s*["\']([^"\']+)', home.text) or re.search(r'tt\s*[:=]\s*["\']([^"\']+)', home.text))
         if not m:
+            log.warning("ssstik %s: no token (HTTP %s, %d bytes)", tag, home.status_code, len(home.text))
             return [], None
         r = s.post("https://ssstik.io/abc?url=dl", data={"id": url, "locale": "en", "tt": m.group(1)},
                    headers={"Referer": "https://ssstik.io/", "HX-Request": "true"}, timeout=60)
         links = re.findall(r'href="(https?://[^"]+)"', r.text)
         imgs = [l for l in links if "/ssstik/m/" not in l]
         music = next((l for l in links if "/ssstik/m/" in l), None)
+        if not imgs:
+            log.warning("ssstik %s: HTTP %s, no links (%d bytes) %r", tag, r.status_code, len(r.text), re.sub(r"\s+", " ", r.text)[:120])
         return imgs, music
     except Exception as e:
-        log.warning("ssstik slideshow lookup failed: %s", str(e)[:120])
+        log.warning("ssstik %s lookup failed: %s", tag, str(e)[:120])
         return [], None
 
 
@@ -242,19 +256,23 @@ def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
     """TikTok photo posts: get the images + the sound, build an mp4 slideshow with the music."""
     from curl_cffi import requests as creq
     try:
-        images, murl = _slideshow_sources_tikwm(url)
-        for attempt in range(3):
+        images, murl, via = [], None, False
+        order = [(_slideshow_sources_tikwm, False), (_slideshow_sources_ssstik, False)]
+        if warp_up():
+            order += [(_slideshow_sources_tikwm, True), (_slideshow_sources_ssstik, True)]
+        order += [(_slideshow_sources_ssstik, False)]
+        for fn, w in order:
+            images, murl = fn(url, w)
             if images:
+                via = w
                 break
-            images, murl = _slideshow_sources_ssstik(url)
-            if not images and attempt < 2:
-                _time.sleep(3)
+            _time.sleep(2)
         log.info("slideshow sources: %d images, music=%s", len(images), bool(murl))
         if not images:
             return None
         files = []
         for i, u in enumerate(images[:35]):
-            r = creq.get(u, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"})
+            r = creq.get(u, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"}, proxies=_px(via))
             if r.status_code != 200 or len(r.content) < 2000:
                 continue
             head = r.content[:12]
@@ -269,7 +287,7 @@ def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
             return None
         audio = None
         if murl:
-            r = creq.get(murl, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"})
+            r = creq.get(murl, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"}, proxies=_px(via))
             if r.status_code == 200 and len(r.content) > 2000:
                 audio = os.path.join(tmp, "music.audio")
                 with open(audio, "wb") as f:
@@ -941,6 +959,29 @@ def run_health_server() -> None:
             if self.path.startswith("/bot-stats-8bad075aeeda65e5ec15a9ea05fd47a0"):
                 import json as _json
                 body = _json.dumps(_stats()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/dl-selftest-8bad075aeeda65e5ec15a9ea05fd47a0"):
+                import json as _json
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                u = (q.get("u") or [""])[0]
+                res = {"url": u}
+                if SUPPORTED.search(u):
+                    t0 = _time.time()
+                    path, err = download_and_prepare(u)
+                    res.update({"err": err, "secs": round(_time.time() - t0, 1)})
+                    if path:
+                        res["mb"] = round(os.path.getsize(path) / 1048576, 2)
+                        try:
+                            res["streams"] = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+                                                            capture_output=True, text=True, timeout=30).stdout.split()
+                        except Exception:
+                            pass
+                        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+                body = _json.dumps(res).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
