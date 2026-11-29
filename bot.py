@@ -972,7 +972,10 @@ def run_health_server() -> None:
                 res = {"url": u}
                 if SUPPORTED.search(u):
                     t0 = _time.time()
-                    path, err = download_and_prepare(u)
+                    if SPOTIFY_RE.search(u) or ANGHAMI_RE.search(u):
+                        path, _info, err = download_music(u)
+                    else:
+                        path, err = download_and_prepare(u)
                     res.update({"err": err, "secs": round(_time.time() - t0, 1)})
                     if path:
                         res["mb"] = round(os.path.getsize(path) / 1048576, 2)
