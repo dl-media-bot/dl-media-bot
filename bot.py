@@ -183,9 +183,86 @@ def download_tiktok_ssstik(url: str, tmp: str) -> str | None:
         resp = s.get(vids[0], headers={"Referer": "https://ssstik.io/"}, timeout=180)
         if resp.status_code != 200 or not resp.content:
             return None
-        return _save_mp4(resp.content, tmp)
+        out = _save_mp4(resp.content, tmp)
+        if out and not _is_video_file(out):
+            os.remove(out)  # a photo post: the "video" link was an image
+            return None
+        return out
     except Exception:
         log.exception("ssstik failed for %s", url)
+        return None
+
+
+def _is_video_file(path: str) -> bool:
+    """True only for real video containers (mp4/mov/webm/mkv); photo posts come back as images."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(16)
+    except OSError:
+        return False
+    return h[4:8] == b"ftyp" or h[:4] == b"\x1a\x45\xdf\xa3"
+
+
+def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
+    """TikTok photo posts: tikwm gives the images + the sound; build an mp4 slideshow with the music."""
+    from curl_cffi import requests as creq
+    try:
+        api = "https://www.tikwm.com/api/?url=" + urllib.parse.quote(url, safe="") + "&hd=1"
+        d = creq.get(api, impersonate="chrome", timeout=45).json()
+        data = d.get("data") or {}
+        images = data.get("images") or []
+        if d.get("code") != 0 or not images:
+            return None
+        files = []
+        for i, u in enumerate(images[:35]):
+            r = creq.get(u, impersonate="chrome", timeout=60)
+            if r.status_code != 200 or len(r.content) < 2000:
+                continue
+            fp = os.path.join(tmp, f"img{i:02d}.img")
+            with open(fp, "wb") as f:
+                f.write(r.content)
+            files.append(fp)
+        if not files:
+            return None
+        audio = None
+        murl = data.get("music") or (data.get("music_info") or {}).get("play")
+        if murl:
+            r = creq.get(murl, impersonate="chrome", timeout=60)
+            if r.status_code == 200 and len(r.content) > 2000:
+                audio = os.path.join(tmp, "music.audio")
+                with open(audio, "wb") as f:
+                    f.write(r.content)
+        adur = 0.0
+        if audio:
+            try:
+                adur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                                             "default=nw=1:nk=1", audio], capture_output=True, text=True, timeout=30).stdout.strip() or 0)
+            except Exception:
+                adur = 0.0
+        per = max(2.5, min(5.0, adur / len(files))) if adur else 3.0
+        total = per * len(files)
+        lst = os.path.join(tmp, "list.txt")
+        with open(lst, "w") as f:
+            for fp in files:
+                f.write(f"file '{fp}'\nduration {per}\n")
+            f.write(f"file '{files[-1]}'\n")
+        out = os.path.join(tmp, "video.mp4")
+        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst]
+        if audio:
+            cmd += ["-stream_loop", "-1", "-i", audio]
+        cmd += ["-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=25,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
+        if audio:
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-map", "0:v", "-map", "1:a"]
+        cmd += ["-t", f"{total:.2f}", "-movflags", "+faststart", out]
+        r = subprocess.run(cmd, capture_output=True, timeout=240)
+        if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 10000:
+            log.warning("slideshow ffmpeg failed: %s", r.stderr[-300:])
+            return None
+        log.info("tiktok slideshow: %d images, audio=%s, %.1fs", len(files), bool(audio), total)
+        return out
+    except Exception:
+        log.exception("tiktok slideshow failed for %s", url)
         return None
 
 
@@ -513,10 +590,14 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
     try:
         if TIKTOK_RE.search(url):
             got = None
-            for api_fn in TIKTOK_API_PATHS:
+            if "/photo/" in url:
+                got = download_tiktok_slideshow(url, tmp)
+            for api_fn in (() if got else TIKTOK_API_PATHS):
                 got = api_fn(url, tmp)
                 if got:
                     break
+            if not got:  # short links (vm.tiktok.com) can hide a photo post: try the slideshow path too
+                got = download_tiktok_slideshow(url, tmp)
             if got:
                 return fit_or_link(got, tmp)
         if RD_RE.search(url):
