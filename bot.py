@@ -203,31 +203,73 @@ def _is_video_file(path: str) -> bool:
     return h[4:8] == b"ftyp" or h[:4] == b"\x1a\x45\xdf\xa3"
 
 
-def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
-    """TikTok photo posts: tikwm gives the images + the sound; build an mp4 slideshow with the music."""
+def _slideshow_sources_tikwm(url: str):
     from curl_cffi import requests as creq
     try:
         api = "https://www.tikwm.com/api/?url=" + urllib.parse.quote(url, safe="") + "&hd=1"
-        d = creq.get(api, impersonate="chrome", timeout=45).json()
-        data = d.get("data") or {}
-        images = data.get("images") or []
-        if d.get("code") != 0 or not images:
+        r = creq.get(api, impersonate="chrome", timeout=45)
+        d = r.json()
+    except Exception as e:
+        log.warning("tikwm slideshow lookup failed: %s", str(e)[:120])
+        return [], None
+    data = d.get("data") or {}
+    if d.get("code") != 0 or not data.get("images"):
+        return [], None
+    return list(data["images"]), data.get("music") or (data.get("music_info") or {}).get("play")
+
+
+def _slideshow_sources_ssstik(url: str):
+    """ssstik returns the photo(s) as image links and the sound as a /ssstik/m/ link."""
+    from curl_cffi import requests as creq
+    try:
+        s = creq.Session(impersonate="chrome")
+        home = s.get("https://ssstik.io/", timeout=30)
+        m = (re.search(r's_tt\s*=\s*["\']([^"\']+)', home.text) or re.search(r'tt\s*[:=]\s*["\']([^"\']+)', home.text))
+        if not m:
+            return [], None
+        r = s.post("https://ssstik.io/abc?url=dl", data={"id": url, "locale": "en", "tt": m.group(1)},
+                   headers={"Referer": "https://ssstik.io/", "HX-Request": "true"}, timeout=60)
+        links = re.findall(r'href="(https?://[^"]+)"', r.text)
+        imgs = [l for l in links if "/ssstik/m/" not in l]
+        music = next((l for l in links if "/ssstik/m/" in l), None)
+        return imgs, music
+    except Exception as e:
+        log.warning("ssstik slideshow lookup failed: %s", str(e)[:120])
+        return [], None
+
+
+def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
+    """TikTok photo posts: get the images + the sound, build an mp4 slideshow with the music."""
+    from curl_cffi import requests as creq
+    try:
+        images, murl = _slideshow_sources_tikwm(url)
+        for attempt in range(3):
+            if images:
+                break
+            images, murl = _slideshow_sources_ssstik(url)
+            if not images and attempt < 2:
+                _time.sleep(3)
+        log.info("slideshow sources: %d images, music=%s", len(images), bool(murl))
+        if not images:
             return None
         files = []
         for i, u in enumerate(images[:35]):
-            r = creq.get(u, impersonate="chrome", timeout=60)
+            r = creq.get(u, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"})
             if r.status_code != 200 or len(r.content) < 2000:
                 continue
-            fp = os.path.join(tmp, f"img{i:02d}.img")
+            head = r.content[:12]
+            if not (head[:3] == b"\xff\xd8\xff" or head[:4] == b"RIFF" or head[:4] == b"\x89PNG"):
+                continue  # not an image (e.g. an actual video link)
+            ext = "jpg" if head[:3] == b"\xff\xd8\xff" else ("png" if head[:4] == b"\x89PNG" else "webp")
+            fp = os.path.join(tmp, f"img{i:02d}.{ext}")
             with open(fp, "wb") as f:
                 f.write(r.content)
             files.append(fp)
         if not files:
             return None
         audio = None
-        murl = data.get("music") or (data.get("music_info") or {}).get("play")
         if murl:
-            r = creq.get(murl, impersonate="chrome", timeout=60)
+            r = creq.get(murl, impersonate="chrome", timeout=60, headers={"Referer": "https://ssstik.io/"})
             if r.status_code == 200 and len(r.content) > 2000:
                 audio = os.path.join(tmp, "music.audio")
                 with open(audio, "wb") as f:
@@ -239,7 +281,7 @@ def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
                                              "default=nw=1:nk=1", audio], capture_output=True, text=True, timeout=30).stdout.strip() or 0)
             except Exception:
                 adur = 0.0
-        per = max(2.5, min(5.0, adur / len(files))) if adur else 3.0
+        per = (min(adur, 30.0) if adur else 8.0) if len(files) == 1 else (max(2.5, min(5.0, adur / len(files))) if adur else 3.0)
         total = per * len(files)
         lst = os.path.join(tmp, "list.txt")
         with open(lst, "w") as f:
