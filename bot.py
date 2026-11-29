@@ -307,11 +307,12 @@ def download_tiktok_slideshow(url: str, tmp: str) -> str | None:
                 f.write(f"file '{fp}'\nduration {per}\n")
             f.write(f"file '{files[-1]}'\n")
         out = os.path.join(tmp, "video.mp4")
-        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst]
+        cmd = ["ffmpeg", "-y", "-threads", "1", "-filter_threads", "1", "-f", "concat", "-safe", "0", "-i", lst]
         if audio:
             cmd += ["-stream_loop", "-1", "-i", audio]
-        cmd += ["-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=25,format=yuv420p",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
+        cmd += ["-vf", "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:black,fps=10,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-threads", "1",
+                "-x264-params", "rc-lookahead=0:ref=1:bframes=0:threads=1"]
         if audio:
             cmd += ["-c:a", "aac", "-b:a", "128k", "-map", "0:v", "-map", "1:a"]
         cmd += ["-t", f"{total:.2f}", "-movflags", "+faststart", out]
