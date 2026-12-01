@@ -3,6 +3,7 @@ import pathlib
 import html as _html
 import logging
 import urllib.parse
+import urllib.request
 import os
 import re
 import shutil
@@ -15,7 +16,7 @@ import yt_dlp
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from telegram import Update
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -69,11 +70,14 @@ def _stats() -> dict:
             "last_30m": window(1800), "last_6h": window(21600),
             "sent_ok": sum(1 for e in _send_events if e[1]), "sent_failed": sum(1 for e in _send_events if not e[1]),
             "last_sent_mb": [e[2] for e in list(_send_events)[-5:] if e[1]],
+            "last_update_age_min": (round((now - _wd["last_update"]) / 60, 1) if _wd["last_update"] else None),
+            "watchdog": {"getme_fails": _wd["fails"], "pending": _wd["pending"], "stuck_checks": _wd["stuck"], "checks": _wd["checks"]},
             "distinct_users_since_start": len(_users_all),
             "distinct_users_by_day_utc": {d: len(v) for d, v in sorted(_users_day.items())},
             "platform_totals_since_start": {k: {"ok": v[0], "failed": v[1]} for k, v in sorted(_plat_totals.items())}}
 
 _START_TS = _time.time()
+_wd = {"last_update": None, "fails": 0, "pending": 0, "stuck": 0, "checks": 0}
 _warp_stats = [0, 0]  # youtube downloads via WARP: [success, failed->fell back to direct]
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -1001,6 +1005,38 @@ def run_health_server() -> None:
     HTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
+async def _note_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    _wd["last_update"] = _time.time()
+
+
+def watchdog_loop() -> None:
+    """Self-heal: if Telegram polling silently stalls (Bot API unreachable, or updates pile up unread), exit so Render restarts us."""
+    import json as _json
+    _time.sleep(90)
+    base = ("http://127.0.0.1:8081" if USE_LOCAL_API else "https://api.telegram.org") + "/bot" + TOKEN
+    def call(m):
+        with urllib.request.urlopen(base + "/" + m, timeout=20) as r:
+            return _json.loads(r.read().decode())
+    while True:
+        try:
+            call("getMe")
+            _wd["fails"] = 0
+            try:
+                n = int(call("getWebhookInfo").get("result", {}).get("pending_update_count", 0))
+            except Exception:
+                n = 0
+            _wd["pending"] = n
+            _wd["stuck"] = _wd["stuck"] + 1 if n >= 3 else 0
+        except Exception as e:
+            _wd["fails"] += 1
+            log.warning("watchdog getMe failed (%d): %s", _wd["fails"], str(e)[:100])
+        _wd["checks"] += 1
+        if _wd["fails"] >= 5 or _wd["stuck"] >= 6:
+            log.error("watchdog: polling looks stuck (fails=%d stuck=%d pending=%d), exiting for restart", _wd["fails"], _wd["stuck"], _wd["pending"])
+            os._exit(1)
+        _time.sleep(60)
+
+
 def main() -> None:
     if os.environ.get("PORT") or os.environ.get("HEALTH_PORT"):
         threading.Thread(target=run_health_server, daemon=True).start()
@@ -1010,10 +1046,12 @@ def main() -> None:
                    .local_mode(True).read_timeout(600).write_timeout(600).connect_timeout(30))
         log.info("using LOCAL Bot API server (uploads up to 2GB, capped at %dMB)", MAX_BYTES // 1048576)
     app = builder.build()
+    app.add_handler(TypeHandler(Update, _note_update), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     threading.Thread(target=lambda: (_time.sleep(45), warp_probe("startup")), daemon=True).start()
+    threading.Thread(target=watchdog_loop, daemon=True).start()
     log.info("bot starting")
     app.run_polling(drop_pending_updates=True)
 
