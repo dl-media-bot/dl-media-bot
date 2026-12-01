@@ -109,8 +109,11 @@ MSG_START = (
     "ممكن تتضغط أو ميقدرش يتبعت."
 )
 MSG_WORKING = "ثانية واحدة، بنزّل الفيديو... ⏳"
-YT_NOT_VIDEO_RE = re.compile(r"youtube\.com/(post/|community|channel/|c/|user/|@[^/?\s]+/?(\?|$)|feed|results)", re.I)
-MSG_NOT_VIDEO = "اللينك ده مش فيديو يوتيوب (منشور أو قناة). ابعت لينك الفيديو نفسه."
+YT_NOT_VIDEO_RE = re.compile(r"youtube\.com/(community|channel/|c/|user/|@[^/?\s]+/?(\?|$)|feed|results)", re.I)
+YT_POST_RE = re.compile(r"youtube\.com/post/", re.I)
+MSG_NOT_VIDEO = "اللينك ده مش فيديو يوتيوب (قناة أو صفحة). ابعت لينك الفيديو نفسه."
+MSG_IMG_WORKING = "ثانية واحدة، بنزّل الصورة... ⏳"
+MSG_POST_NO_IMAGE = "مقدرتش ألاقي صورة في المنشور ده. ممكن يكون منشور كتابة بس."
 MSG_UNSUPPORTED = (
     "اللينك ده مش مدعوم. ابعت لينك من تيك توك أو انستجرام أو يوتيوب أو إكس أو فيسبوك."
 )
@@ -655,6 +658,68 @@ def fit_or_link(path: str, tmp: str) -> tuple[str | None, str | None]:
     return link_fallback(path)
 
 
+def download_youtube_post(url: str, tmp: str) -> tuple[list, str | None, str | None]:
+    """YouTube community-post image(s) via WARP. Returns (image_paths, caption, err).
+    err == 'no_image' when the post has no image; 'fail' on fetch/download errors."""
+    from curl_cffi import requests as creq
+    if not (warp_up() or wait_warp()):
+        return [], None, "fail"
+    px = {"https": WARP_PROXY, "http": WARP_PROXY}
+    try:
+        r = creq.get(url, impersonate="chrome", timeout=45, proxies=px)
+        if r.status_code != 200:
+            log.warning("yt post fetch HTTP %s: %s", r.status_code, url)
+            return [], None, "fail"
+        page = r.text
+    except Exception as e:
+        log.warning("yt post fetch failed: %s", str(e)[:120])
+        return [], None, "fail"
+
+    bases = []
+    for m in re.finditer(r'"backstageImageRenderer"\s*:\s*\{\s*"image"\s*:\s*\{\s*"thumbnails"\s*:\s*\[(.*?)\]', page):
+        urls = re.findall(r'"url"\s*:\s*"(https://yt3\.ggpht\.com/[^"]+)"', m.group(1))
+        if urls:
+            base = re.sub(r"=s\d.*$", "", urls[-1])
+            if base not in bases:
+                bases.append(base)
+    if not bases:
+        mo = re.search(r'<meta property="og:image" content="([^"]+)"', page)
+        if mo:
+            bases = [re.sub(r"=s\d.*$", "", mo.group(1))]
+    if not bases:
+        return [], None, "no_image"
+
+    cap = None
+    mt = re.search(r'<meta property="og:title" content="([^"]+)"', page)
+    if mt:
+        cap = (_html.unescape(mt.group(1)).strip()[:1000]) or None
+
+    paths = []
+    for i, base in enumerate(bases[:10]):
+        for cand in (base + "=s0", base + "=s2048", base + "=s1080"):
+            try:
+                ir = creq.get(cand, impersonate="chrome", timeout=45, proxies=px)
+                if ir.status_code != 200:
+                    continue
+                c = ir.content
+                is_jpg = c[:3] == b"\xff\xd8\xff"
+                is_png = c[:8].startswith(b"\x89PNG")
+                if not (is_jpg or is_png):
+                    continue
+                p = os.path.join(tmp, f"img{i}" + (".png" if is_png else ".jpg"))
+                with open(p, "wb") as f:
+                    f.write(c)
+                paths.append(p)
+                break
+            except Exception as e:
+                log.warning("yt post image fetch failed (%s): %s", cand[:60], str(e)[:100])
+        else:
+            log.warning("yt post image %d could not be fetched", i)
+    if not paths:
+        return [], cap, "fail"
+    return paths, cap, None
+
+
 def download_and_prepare(url: str) -> tuple[str | None, str | None]:
     """Return (path, None) on success or (None, error_code)."""
     _sweep_tmp()
@@ -907,6 +972,51 @@ async def handle_music(update: Update, url: str) -> None:
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
+async def handle_youtube_post(update: Update, url: str) -> None:
+    platform = "youtube"
+    status = await update.message.reply_text(MSG_IMG_WORKING)
+    await update.message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    tmp = tempfile.mkdtemp()
+    try:
+        try:
+            paths, cap, err = await asyncio.wait_for(asyncio.to_thread(download_youtube_post, url, tmp), timeout=150)
+        except asyncio.TimeoutError:
+            log.warning("yt post timed out: %s", url)
+            paths, cap, err = [], None, "fail"
+        if err == "no_image":
+            _record(False, platform)
+            await status.edit_text(MSG_POST_NO_IMAGE)
+            return
+        if err or not paths:
+            _record(False, platform)
+            await status.edit_text(MSG_FAIL)
+            return
+        _record(True, platform)
+        try:
+            if len(paths) == 1:
+                if USE_LOCAL_API:
+                    await update.message.reply_photo(photo=pathlib.Path(paths[0]), caption=cap)
+                else:
+                    with open(paths[0], "rb") as f:
+                        await update.message.reply_photo(photo=f, caption=cap)
+            else:
+                from telegram import InputMediaPhoto
+                media = []
+                for p in paths:
+                    media.append(InputMediaPhoto(media=pathlib.Path(p)) if USE_LOCAL_API else InputMediaPhoto(media=open(p, "rb")))
+                if cap:
+                    media[0].caption = cap
+                await update.message.reply_media_group(media=media)
+            _sent(True, paths[0])
+            await status.delete()
+        except Exception:
+            _sent(False, paths[0])
+            log.exception("post photo send failed")
+            await status.edit_text(MSG_FAIL)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.message.text or ""
     urls = URL_RE.findall(text)
@@ -916,6 +1026,13 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         return
     if not supported:
         await update.message.reply_text(MSG_UNSUPPORTED)
+        return
+    if YT_POST_RE.search(supported):
+        try:
+            _seen_user(update.effective_user.id)
+        except Exception:
+            pass
+        await handle_youtube_post(update, supported)
         return
     if YT_NOT_VIDEO_RE.search(supported):
         await update.message.reply_text(MSG_NOT_VIDEO)
@@ -1002,7 +1119,16 @@ def run_health_server() -> None:
                 res = {"url": u}
                 if SUPPORTED.search(u):
                     t0 = _time.time()
-                    if SPOTIFY_RE.search(u) or ANGHAMI_RE.search(u):
+                    path = None
+                    if YT_POST_RE.search(u):
+                        tmp2 = tempfile.mkdtemp()
+                        try:
+                            _paths, _cap, err = download_youtube_post(u, tmp2)
+                            res.update({"images": len(_paths),
+                                        "mb": round(sum(os.path.getsize(p) for p in _paths) / 1048576, 2) if _paths else 0})
+                        finally:
+                            shutil.rmtree(tmp2, ignore_errors=True)
+                    elif SPOTIFY_RE.search(u) or ANGHAMI_RE.search(u):
                         path, _info, err = download_music(u)
                     else:
                         path, err = download_and_prepare(u)
