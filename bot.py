@@ -108,6 +108,8 @@ MSG_START = (
     "ممكن تتضغط أو ميقدرش يتبعت."
 )
 MSG_WORKING = "ثانية واحدة، بنزّل الفيديو... ⏳"
+YT_NOT_VIDEO_RE = re.compile(r"youtube\.com/(post/|community|channel/|c/|user/|@[^/?\s]+/?(\?|$)|feed|results)", re.I)
+MSG_NOT_VIDEO = "اللينك ده مش فيديو يوتيوب (منشور أو قناة). ابعت لينك الفيديو نفسه."
 MSG_UNSUPPORTED = (
     "اللينك ده مش مدعوم. ابعت لينك من تيك توك أو انستجرام أو يوتيوب أو إكس أو فيسبوك."
 )
@@ -694,8 +696,12 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
                     with yt_dlp.YoutubeDL(wopts) as ydl:
                         ydl.download([url])
                     done = any(f.startswith("video.") for f in os.listdir(tmp))
-                except Exception:
+                except Exception as _e:
                     log.exception("youtube via WARP failed (attempt %d): %s", attempt + 1, url)
+                    if re.search(r"does not have a|Unsupported URL|Video unavailable|Private video|has been removed|members-only|is not a valid URL|age-restricted|Premieres in|live event will begin", str(_e), re.I):
+                        log.info("youtube error not fixable by WARP rotation, failing fast")
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        return None, "fail"
                 log.info("youtube via WARP %s in %.1fs (attempt %d)", "ok" if done else "FAILED", _time.time() - _t0, attempt + 1)
                 _warp_stats[0 if done else 1] += 1
                 if done:
@@ -896,6 +902,9 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         return
     if not supported:
         await update.message.reply_text(MSG_UNSUPPORTED)
+        return
+    if YT_NOT_VIDEO_RE.search(supported):
+        await update.message.reply_text(MSG_NOT_VIDEO)
         return
 
     try:
