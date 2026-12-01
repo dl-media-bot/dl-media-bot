@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import pathlib
 import html as _html
 import logging
@@ -498,13 +499,17 @@ def warp_probe(tag: str = "probe") -> None:
 YT_BUDGET = (390 if USE_LOCAL_API else 46) * 1024 * 1024  # video+audio must fit under Telegram's cap without re-encoding
 
 
+_yt_info: dict = {}
+
+
 def pick_youtube_format(url: str, budget: int = None) -> tuple[str | None, bool]:
     """Via WARP: choose the best (<=1080p) video+audio pair whose estimated size fits the 50MB cap.
     Returns (format_string|None, known). format None with known=True means nothing fits (too long)."""
     o = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True, "socket_timeout": 15,
          "retries": 1, "extractor_retries": 1, "proxy": WARP_PROXY}
     with yt_dlp.YoutubeDL(o) as ydl:
-        info = ydl.extract_info(url, download=False)
+        info = ydl.extract_info(url, download=False, process=False)
+    _yt_info[url] = (_time.time(), info)  # reused by the download so YouTube is only queried once
     dur = info.get("duration") or 0
     budget = budget or YT_BUDGET
 
@@ -693,8 +698,16 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
                     wopts = ydl_opts_warp(outtmpl)
                     if fmt:
                         wopts["format"] = fmt
+                    cached = _yt_info.pop(url, None)
                     with yt_dlp.YoutubeDL(wopts) as ydl:
-                        ydl.download([url])
+                        if cached and _time.time() - cached[0] < 120 and fmt:
+                            try:
+                                ydl.process_ie_result(copy.deepcopy(cached[1]), download=True)
+                            except Exception:
+                                log.warning("reusing extracted info failed, extracting again", exc_info=True)
+                                ydl.download([url])
+                        else:
+                            ydl.download([url])
                     done = any(f.startswith("video.") for f in os.listdir(tmp))
                 except Exception as _e:
                     log.exception("youtube via WARP failed (attempt %d): %s", attempt + 1, url)
@@ -884,6 +897,7 @@ async def handle_music(update: Update, url: str) -> None:
             await update.message.reply_audio(audio=f, title=info["title"], performer=info["artist"] or None,
                                              duration=info.get("duration"), caption=MSG_MUSIC_NOTE.format(src=src))
         _sent(True, path)
+        log.info("timing: upload %.1fs, %.1fMB (%s)", _time.time() - _t_send, os.path.getsize(path) / 1048576, platform)
         await status.delete()
     except Exception:
         _sent(False, path)
@@ -917,6 +931,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
 
     status = await update.message.reply_text(MSG_WORKING)
     await update.message.chat.send_action(ChatAction.UPLOAD_VIDEO)
+    _t_dl = _time.time()
     try:
         path, err = await asyncio.wait_for(asyncio.to_thread(download_and_prepare, supported), timeout=900)
     except asyncio.TimeoutError:
@@ -939,6 +954,8 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         await status.edit_text(MSG_FAIL)
         return
     _record(True, platform)
+    _t_send = _time.time()
+    log.info("timing: download+prepare %.1fs (%s)", _t_send - _t_dl, platform)
     try:
         if USE_LOCAL_API:
             await update.message.reply_video(video=pathlib.Path(path), supports_streaming=True)
@@ -1062,7 +1079,7 @@ def main() -> None:
     threading.Thread(target=lambda: (_time.sleep(45), warp_probe("startup")), daemon=True).start()
     threading.Thread(target=watchdog_loop, daemon=True).start()
     log.info("bot starting")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
