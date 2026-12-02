@@ -541,9 +541,24 @@ def pick_youtube_format(url: str, budget: int = None) -> tuple[str | None, bool]
     return None, True
 
 
-def ydl_opts_warp(outtmpl: str) -> dict:
-    """YouTube via the WARP exit: default clients, no impersonation (as tested)."""
-    return {
+def _aria2_http_proxy() -> str | None:
+    """HTTP proxy (over the WARP tunnel) aria2c can use for multi-connection YouTube downloads, or None."""
+    import socket
+    if not shutil.which("aria2c"):
+        return None
+    if not os.path.exists("/tmp/warp/ok"):
+        return None
+    try:
+        with socket.create_connection(("127.0.0.1", 1081), timeout=1):
+            return "http://127.0.0.1:1081"
+    except OSError:
+        return None
+
+
+def ydl_opts_warp(outtmpl: str, aria2: bool = False) -> dict:
+    """YouTube via the WARP exit: default clients, no impersonation (as tested).
+    aria2=True routes the file download through aria2c (multi-connection) over the WARP HTTP proxy."""
+    o = {
         "outtmpl": outtmpl,
         "format": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/"
                   "b[height<=1080][ext=mp4]/b[height<=1080]/b",
@@ -558,6 +573,18 @@ def ydl_opts_warp(outtmpl: str) -> dict:
         "concurrent_fragment_downloads": 4,
         "proxy": WARP_PROXY,
     }
+    if aria2:
+        px = _aria2_http_proxy()
+        if px:
+            o["external_downloader"] = "aria2c"
+            o["external_downloader_args"] = [
+                "-x", "8", "-s", "8", "-k", "1M", "--file-allocation=none",
+                "--all-proxy=" + px,
+                "--max-tries=3", "--retry-wait=1", "--timeout=20", "--connect-timeout=10",
+                "--console-log-level=warn", "--summary-interval=0", "--download-result=hide",
+                "--allow-overwrite=true", "--auto-file-renaming=false",
+            ]
+    return o
 
 
 def ydl_opts(outtmpl: str) -> dict:
@@ -760,7 +787,7 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
                         if known and not fmt:
                             shutil.rmtree(tmp, ignore_errors=True)
                             return None, "too_big"
-                    wopts = ydl_opts_warp(outtmpl)
+                    wopts = ydl_opts_warp(outtmpl, aria2=(attempt < 2))
                     if fmt:
                         wopts["format"] = fmt
                     cached = _yt_info.pop(url, None)

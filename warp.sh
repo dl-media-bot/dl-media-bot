@@ -14,6 +14,7 @@ start_wp() { # $1 = endpoint
   pkill wireproxy 2>/dev/null; sleep 1
   sed "s#^Endpoint = .*#Endpoint = $1#" wp.base > wp.conf
   printf '\n[Socks5]\nBindAddress = 127.0.0.1:1080\n' >> wp.conf
+  printf '\n[http]\nBindAddress = 127.0.0.1:1081\n' >> wp.conf
   wireproxy -c wp.conf >$D/wp.log 2>&1 &
 }
 fails=0
