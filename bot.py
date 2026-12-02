@@ -1031,10 +1031,13 @@ async def handle_youtube_post(update: Update, url: str) -> None:
             else:
                 from telegram import InputMediaPhoto
                 media = []
-                for p in paths:
-                    media.append(InputMediaPhoto(media=pathlib.Path(p)) if USE_LOCAL_API else InputMediaPhoto(media=open(p, "rb")))
-                if cap:
-                    media[0].caption = cap
+                for i, p in enumerate(paths):
+                    # PTB media objects are immutable: caption must be set at construction, not assigned later.
+                    caption = cap if (i == 0 and cap) else None
+                    if USE_LOCAL_API:
+                        media.append(InputMediaPhoto(media=pathlib.Path(p), caption=caption))
+                    else:
+                        media.append(InputMediaPhoto(media=open(p, "rb"), caption=caption))
                 await update.message.reply_media_group(media=media)
             _sent(True, paths[0])
             await status.delete()
