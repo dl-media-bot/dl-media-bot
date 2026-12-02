@@ -787,7 +787,9 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
                         if known and not fmt:
                             shutil.rmtree(tmp, ignore_errors=True)
                             return None, "too_big"
-                    wopts = ydl_opts_warp(outtmpl, aria2=(attempt < 2))
+                    # aria2c disabled 2026-12-02: it exits code 28 over the WARP HTTP proxy (attempts 1-2 fail),
+                    # native fallback (attempt 3) is what succeeded, and it made downloads slower (136.8s vs 106.7s).
+                    wopts = ydl_opts_warp(outtmpl, aria2=False)
                     if fmt:
                         wopts["format"] = fmt
                     cached = _yt_info.pop(url, None)
