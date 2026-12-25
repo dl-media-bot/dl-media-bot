@@ -1348,6 +1348,28 @@ def run_health_server() -> None:
                 u = (q.get("u") or [""])[0]
                 res = {"url": u}
                 _dbg = (q.get("dbg") or [""])[0]
+                if _dbg == "html":
+                    import re as _re
+                    from curl_cffi import requests as _creq
+                    _ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    try:
+                        _r = _creq.get(u, impersonate="chrome", headers={"Accept-Language": "en-US,en;q=0.9"}, timeout=45)
+                        _h = _r.text or ""
+                        res["http"] = _r.status_code
+                        res["len"] = len(_h)
+                        for _k in ("dash_manifest", "playable_url", "audio_playable_url", "audio/mp4",
+                                   "representation_id", "video_id", "browser_native_hd_url", "browser_native_sd_url"):
+                            res[_k] = _h.count(_k)
+                        _m = _re.search(r'"audio[^"]{0,40}"', _h)
+                        res["audio_hint"] = _m.group(0) if _m else None
+                    except Exception as _e:
+                        res["dbg_err"] = str(_e)[:200]
+                    body = _json.dumps(res).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if _dbg.startswith("formats"):
                     _o = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
                           "socket_timeout": 30, "retries": 2, "extractor_retries": 1}
