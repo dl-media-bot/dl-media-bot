@@ -872,6 +872,77 @@ def _audio_only_formats(url: str):
     return [], None, url
 
 
+def _fb_manifest_audio(url: str, tmp: str) -> str | None:
+    """Facebook's own DASH manifest, read straight from the page, always lists the audio track even
+    when the extractor's format list leaves it out (reels from a datacenter IP: 8 formats, no audio).
+    Pull the audio representation's BaseURL (the complete m4a) and return it as a local file."""
+    import json as _json
+    import xml.etree.ElementTree as _ET
+    from curl_cffi import requests as _creq
+    try:
+        r = _creq.get(url, impersonate="chrome", headers={"Accept-Language": "en-US,en;q=0.9"}, timeout=45)
+        page = r.text or ""
+    except Exception as e:
+        log.warning("manifest audio: page fetch failed: %s", str(e)[:120])
+        return None
+    m = re.search(r'"dash_manifest_xml_string":"(.*?)","', page, re.S)
+    if not m:
+        log.info("manifest audio: no dash manifest in the page")
+        return None
+    try:
+        mpd = _json.loads('"' + m.group(1) + '"')
+        root = _ET.fromstring(mpd)
+    except Exception as e:
+        log.warning("manifest audio: manifest parse failed: %s", str(e)[:120])
+        return None
+    ns = "{urn:mpeg:dash:schema:mpd:2011}"
+    best = None
+    for aset in root.iter(ns + "AdaptationSet"):
+        if aset.get("contentType") != "audio":
+            continue
+        for rep in aset.iter(ns + "Representation"):
+            for b in rep.iter(ns + "BaseURL"):
+                if b.text:
+                    bw = int(rep.get("bandwidth") or 0)
+                    if not best or bw > best[0]:
+                        best = (bw, b.text)
+    if not best:
+        log.info("manifest audio: no audio representation in the manifest")
+        return None
+    try:
+        a = _creq.get(best[1], impersonate="chrome", timeout=120)
+        if a.status_code != 200 or len(a.content) < 1024:
+            log.warning("manifest audio: download HTTP %s (%d bytes)", a.status_code, len(a.content))
+            return None
+    except Exception as e:
+        log.warning("manifest audio: download failed: %s", str(e)[:120])
+        return None
+    out = os.path.join(tmp, "manifest_audio.m4a")
+    with open(out, "wb") as f:
+        f.write(a.content)
+    if not _av_probe(out)["audio"]:
+        log.warning("manifest audio: downloaded file has no audio stream")
+        return None
+    log.info("manifest audio: %d bytes, %s %s", len(a.content), _av_probe(out)["audio"], _av_probe(out)["mean_db"])
+    return out
+
+
+def _mux_audio_file(video: str, audio: str, tmp: str) -> str | None:
+    """Mux an audio file into a video file, copying the video stream. None on failure."""
+    dst = os.path.join(tmp, "with_audio.mp4")
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-i", video, "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+                            "-movflags", "+faststart", "-shortest", dst], capture_output=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        log.warning("mux timed out")
+        return None
+    if r.returncode != 0 or not os.path.exists(dst) or not _av_probe(dst)["audio"]:
+        log.warning("mux failed: %s", (r.stderr or b"")[-300:])
+        return None
+    return dst
+
+
 def _mux_missing_audio(path: str, url: str, tmp: str) -> str:
     """The downloaded file has no audio stream (Facebook reels serve a video-only rendition).
     Fetch the site's audio-only stream and mux it in, so a silent file is never delivered."""
@@ -890,12 +961,8 @@ def _mux_missing_audio(path: str, url: str, tmp: str) -> str:
     parts = [os.path.join(tmp, f) for f in os.listdir(tmp) if f.startswith("audio_only.")]
     if not parts:
         return path
-    dst = os.path.join(tmp, "with_audio.mp4")
-    r = subprocess.run(["ffmpeg", "-y", "-i", path, "-i", parts[0], "-map", "0:v:0", "-map", "1:a:0",
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-                        "-movflags", "+faststart", "-shortest", dst], capture_output=True, timeout=600)
-    if r.returncode != 0 or not os.path.exists(dst) or not _av_probe(dst)["audio"]:
-        log.warning("audio fallback: mux failed: %s", (r.stderr or b"")[-300:])
+    dst = _mux_audio_file(path, parts[0], tmp)
+    if not dst:
         return path
     log.info("audio fallback: muxed %s into the video (%.1fMB -> %.1fMB)", aud_id,
              os.path.getsize(path) / 1048576, os.path.getsize(dst) / 1048576)
@@ -994,6 +1061,10 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
             # Telegram plays back reliably (AAC-LC audio; H.264 video when the file is small).
             if not _av_probe(path)["audio"]:
                 path = _mux_missing_audio(path, url, tmp)
+            if not _av_probe(path)["audio"] and "facebook.com" in url:
+                _fa = _fb_manifest_audio(url, tmp)
+                if _fa:
+                    path = _mux_audio_file(path, _fa, tmp) or path
             path = _tg_compat(path, tmp)
         return fit_or_link(path, tmp)
     except Exception:
