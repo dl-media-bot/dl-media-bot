@@ -826,34 +826,55 @@ def download_youtube_post(url: str, tmp: str) -> tuple[list, str | None, str | N
     return paths, cap, None
 
 
+def _audio_only_formats(url: str):
+    """Best audio-only stream for a link, or ([], None).
+
+    The extractor's answer depends on how the page is requested: with browser impersonation Facebook
+    hands back only its progressive 'hd' rendition (video-only for reels), while a plain request still
+    exposes the DASH manifest with a separate audio track. So try the variants in turn and use the
+    first one that actually offers audio."""
+    def _variant_name(o):
+        return "impersonated" if o.get("impersonate") else ("mobile-UA" if o.get("http_headers") else "plain")
+
+    base = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+            "socket_timeout": 30, "retries": 2, "extractor_retries": 1}
+    mobile = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    variants = [dict(base, impersonate=ImpersonateTarget.from_str("chrome")), dict(base),
+                dict(base, http_headers={"User-Agent": mobile})]
+    for opts in variants:
+        cur, info = url, None
+        for _hop in range(3):  # share links (facebook.com/share/r/...) resolve to the real post first
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(cur, download=False, process=False)
+            except Exception as e:
+                log.info("audio fallback: extract failed (%s): %s", _variant_name(opts), str(e)[:100])
+                info = None
+                break
+            if (info.get("formats") or []) or not info.get("url") or info["url"] == cur:
+                break
+            cur = info["url"]
+        fm = (info or {}).get("formats") or []
+        auds = [f for f in fm if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+        log.info("audio fallback: %s extraction, %d formats, %d audio-only", _variant_name(opts), len(fm), len(auds))
+        if auds:
+            auds.sort(key=lambda f: (f.get("ext") != "m4a", -(f.get("abr") or f.get("tbr") or 0)))
+            return auds, opts, cur
+    return [], None, url
+
+
 def _mux_missing_audio(path: str, url: str, tmp: str) -> str:
-    """The downloaded file has no audio stream (a video-only rendition). Fetch the site's best
-    audio-only stream and mux it in, so a silent file is never delivered."""
-    o = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
-         "socket_timeout": 30, "retries": 2, "extractor_retries": 1,
-         "impersonate": ImpersonateTarget.from_str("chrome")}
-    info = None
-    for _hop in range(3):  # a share link (facebook.com/share/r/...) resolves to the real post first
-        try:
-            with yt_dlp.YoutubeDL(o) as ydl:
-                info = ydl.extract_info(url, download=False, process=False)
-        except Exception as e:
-            log.warning("audio fallback: extract failed: %s", str(e)[:120])
-            return path
-        if info.get("formats") or not info.get("url") or info["url"] == url:
-            break
-        url = info["url"]
-    auds = [f for f in ((info or {}).get("formats") or [])
-            if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+    """The downloaded file has no audio stream (Facebook reels serve a video-only rendition).
+    Fetch the site's audio-only stream and mux it in, so a silent file is never delivered."""
+    auds, opts, src_url = _audio_only_formats(url)
     if not auds:
-        log.warning("audio fallback: this link offers no audio-only stream")
+        log.warning("audio fallback: no audio-only stream found, delivering as downloaded")
         return path
-    auds.sort(key=lambda f: (f.get("ext") != "m4a", -(f.get("abr") or f.get("tbr") or 0)))
     aud_id = auds[0]["format_id"]
-    o2 = dict(o, format=aud_id, outtmpl=os.path.join(tmp, "audio_only.%(ext)s"))
+    o2 = dict(opts, format=aud_id, outtmpl=os.path.join(tmp, "audio_only.%(ext)s"))
     try:
         with yt_dlp.YoutubeDL(o2) as ydl:
-            ydl.download([url])
+            ydl.download([src_url])
     except Exception as e:
         log.warning("audio fallback: audio download failed: %s", str(e)[:120])
         return path
@@ -867,7 +888,8 @@ def _mux_missing_audio(path: str, url: str, tmp: str) -> str:
     if r.returncode != 0 or not os.path.exists(dst) or not _av_probe(dst)["audio"]:
         log.warning("audio fallback: mux failed: %s", (r.stderr or b"")[-300:])
         return path
-    log.info("audio fallback: muxed %s into the video", aud_id)
+    log.info("audio fallback: muxed %s into the video (%.1fMB -> %.1fMB)", aud_id,
+             os.path.getsize(path) / 1048576, os.path.getsize(dst) / 1048576)
     try:
         os.remove(path)
     except OSError:
