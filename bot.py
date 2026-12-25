@@ -834,13 +834,22 @@ def _audio_only_formats(url: str):
     exposes the DASH manifest with a separate audio track. So try the variants in turn and use the
     first one that actually offers audio."""
     def _variant_name(o):
-        return "impersonated" if o.get("impersonate") else ("mobile-UA" if o.get("http_headers") else "plain")
+        if o.get("proxy"):
+            return "warp"
+        if o.get("impersonate"):
+            return "impersonated"
+        return "mobile-UA" if o.get("http_headers") else "plain"
 
     base = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
             "socket_timeout": 30, "retries": 2, "extractor_retries": 1}
     mobile = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     variants = [dict(base, impersonate=ImpersonateTarget.from_str("chrome")), dict(base),
                 dict(base, http_headers={"User-Agent": mobile})]
+    try:
+        if warp_up():
+            variants.append(dict(base, proxy=WARP_PROXY, http_headers={"User-Agent": mobile}))
+    except Exception:
+        pass
     for opts in variants:
         cur, info = url, None
         for _hop in range(3):  # share links (facebook.com/share/r/...) resolve to the real post first
@@ -1338,6 +1347,32 @@ def run_health_server() -> None:
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 u = (q.get("u") or [""])[0]
                 res = {"url": u}
+                _dbg = (q.get("dbg") or [""])[0]
+                if _dbg.startswith("formats"):
+                    _o = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                          "socket_timeout": 30, "retries": 2, "extractor_retries": 1}
+                    if _dbg == "formats_plain":
+                        pass
+                    elif _dbg == "formats_warp":
+                        _o["proxy"] = WARP_PROXY
+                    else:
+                        _o["impersonate"] = ImpersonateTarget.from_str("chrome")
+                    try:
+                        with yt_dlp.YoutubeDL(_o) as _ydl:
+                            _info = _ydl.extract_info(u, download=False, process=False)
+                        res["extractor"] = _info.get("extractor")
+                        res["resolved"] = str(_info.get("url") or "")[:200]
+                        res["formats"] = [{"id": f.get("format_id"), "ext": f.get("ext"), "v": f.get("vcodec"),
+                                           "a": f.get("acodec"), "w": f.get("width"), "h": f.get("height")}
+                                          for f in (_info.get("formats") or [])]
+                    except Exception as _e:
+                        res["dbg_err"] = str(_e)[:200]
+                    body = _json.dumps(res).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 _refused = _selftest_guard(u)
                 if _refused:
                     res.update({"err": "selftest_refused", "guard": _refused})
