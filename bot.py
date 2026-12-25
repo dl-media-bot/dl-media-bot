@@ -873,58 +873,87 @@ def _audio_only_formats(url: str):
 
 
 def _fb_manifest_audio(url: str, tmp: str) -> str | None:
-    """Facebook's own DASH manifest, read straight from the page, always lists the audio track even
-    when the extractor's format list leaves it out (reels from a datacenter IP: 8 formats, no audio).
-    Pull the audio representation's BaseURL (the complete m4a) and return it as a local file."""
+    """Facebook's own DASH manifest lists the audio track even when the extractor's format list leaves
+    it out. Read the manifest out of the page and pull the audio representation's BaseURL (the whole
+    m4a). The page is requested over several routes because Facebook answers differently depending on
+    the exit IP: directly, over the WARP tunnel, and via the mbasic surface."""
     import json as _json
     import xml.etree.ElementTree as _ET
     from curl_cffi import requests as _creq
+
+    pages = [url]
     try:
-        r = _creq.get(url, impersonate="chrome", headers={"Accept-Language": "en-US,en;q=0.9"}, timeout=45)
-        page = r.text or ""
-    except Exception as e:
-        log.warning("manifest audio: page fetch failed: %s", str(e)[:120])
-        return None
-    m = re.search(r'"dash_manifest_xml_string":"(.*?)","', page, re.S)
-    if not m:
-        log.info("manifest audio: no dash manifest in the page")
-        return None
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                               "socket_timeout": 20, "retries": 1, "extractor_retries": 1}) as ydl:
+            _info = ydl.extract_info(url, download=False, process=False)
+        _resolved = _info.get("url")
+        if _resolved and _resolved not in pages:
+            pages.append(_resolved)
+    except Exception:
+        pass
+    if "facebook.com" in url:
+        pages.append(re.sub(r"https?://(www|m)\.facebook\.com", "https://mbasic.facebook.com", url))
+
+    routes = [None]
     try:
-        mpd = _json.loads('"' + m.group(1) + '"')
-        root = _ET.fromstring(mpd)
-    except Exception as e:
-        log.warning("manifest audio: manifest parse failed: %s", str(e)[:120])
-        return None
-    ns = "{urn:mpeg:dash:schema:mpd:2011}"
-    best = None
-    for aset in root.iter(ns + "AdaptationSet"):
-        if aset.get("contentType") != "audio":
-            continue
-        for rep in aset.iter(ns + "Representation"):
-            for b in rep.iter(ns + "BaseURL"):
-                if b.text:
-                    bw = int(rep.get("bandwidth") or 0)
-                    if not best or bw > best[0]:
-                        best = (bw, b.text)
-    if not best:
-        log.info("manifest audio: no audio representation in the manifest")
-        return None
-    try:
-        a = _creq.get(best[1], impersonate="chrome", timeout=120)
-        if a.status_code != 200 or len(a.content) < 1024:
-            log.warning("manifest audio: download HTTP %s (%d bytes)", a.status_code, len(a.content))
-            return None
-    except Exception as e:
-        log.warning("manifest audio: download failed: %s", str(e)[:120])
-        return None
-    out = os.path.join(tmp, "manifest_audio.m4a")
-    with open(out, "wb") as f:
-        f.write(a.content)
-    if not _av_probe(out)["audio"]:
-        log.warning("manifest audio: downloaded file has no audio stream")
-        return None
-    log.info("manifest audio: %d bytes, %s %s", len(a.content), _av_probe(out)["audio"], _av_probe(out)["mean_db"])
-    return out
+        if warp_up():
+            routes.append(WARP_PROXY)
+    except Exception:
+        pass
+
+    for page_url in pages:
+        for proxy in routes:
+            tag = ("warp " if proxy else "direct ") + page_url[:60]
+            try:
+                r = _creq.get(page_url, impersonate="chrome", timeout=45,
+                              headers={"Accept-Language": "en-US,en;q=0.9"},
+                              proxies={"http": proxy, "https": proxy} if proxy else None)
+                page = r.text or ""
+            except Exception as e:
+                log.info("manifest audio: %s fetch failed: %s", tag, str(e)[:100])
+                continue
+            m = re.search(r'"dash_manifest_xml_string":"(.*?)","', page, re.S)
+            if not m:
+                log.info("manifest audio: %s HTTP %s, no manifest (%d bytes)", tag, r.status_code, len(page))
+                continue
+            try:
+                root = _ET.fromstring(_json.loads('"' + m.group(1) + '"'))
+            except Exception as e:
+                log.warning("manifest audio: %s parse failed: %s", tag, str(e)[:100])
+                continue
+            ns = "{urn:mpeg:dash:schema:mpd:2011}"
+            best = None
+            for aset in root.iter(ns + "AdaptationSet"):
+                if aset.get("contentType") != "audio":
+                    continue
+                for rep in aset.iter(ns + "Representation"):
+                    for b in rep.iter(ns + "BaseURL"):
+                        if b.text:
+                            bw = int(rep.get("bandwidth") or 0)
+                            if not best or bw > best[0]:
+                                best = (bw, b.text)
+            if not best:
+                log.info("manifest audio: %s manifest has no audio representation", tag)
+                continue
+            try:
+                a = _creq.get(best[1], impersonate="chrome", timeout=120,
+                              proxies={"http": proxy, "https": proxy} if proxy else None)
+                if a.status_code != 200 or len(a.content) < 1024:
+                    log.warning("manifest audio: %s audio download HTTP %s (%d bytes)", tag, a.status_code, len(a.content))
+                    continue
+            except Exception as e:
+                log.warning("manifest audio: %s audio download failed: %s", tag, str(e)[:100])
+                continue
+            out = os.path.join(tmp, "manifest_audio.m4a")
+            with open(out, "wb") as f:
+                f.write(a.content)
+            info = _av_probe(out)
+            if not info["audio"]:
+                log.warning("manifest audio: %s downloaded file has no audio stream", tag)
+                continue
+            log.info("manifest audio: %s -> %d bytes, %s %sdB", tag, len(a.content), info["audio"], info["mean_db"])
+            return out
+    return None
 
 
 def _mux_audio_file(video: str, audio: str, tmp: str) -> str | None:
