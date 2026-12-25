@@ -622,6 +622,85 @@ def compress(src: str, dst: str, scale: int, crf: int) -> bool:
     return r.returncode == 0 and os.path.exists(dst)
 
 
+def _av_probe(path: str) -> dict:
+    """Codecs and audio loudness of a media file, so every delivery can be checked after the fact."""
+    out = {"video": None, "audio": None, "aprofile": None, "mean_db": None}
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,profile",
+                            "-of", "default=nw=1", path], capture_output=True, text=True, timeout=30)
+        cur = {}
+        for line in r.stdout.splitlines() + ["codec_type="]:
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k == "codec_type":
+                if v == "video" and not out["video"]:
+                    out["video"] = cur.get("codec_name")
+                elif v == "audio" and not out["audio"]:
+                    out["audio"], out["aprofile"] = cur.get("codec_name"), cur.get("profile")
+                cur = {}
+            else:
+                cur[k] = v
+    except Exception:
+        pass
+    if out["audio"]:
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-map", "0:a:0",
+                                "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True, timeout=90)
+            for line in (r.stderr or "").splitlines():
+                if "mean_volume:" in line:
+                    out["mean_db"] = float(line.split("mean_volume:")[1].split("dB")[0].strip())
+        except Exception:
+            pass
+    return out
+
+
+TG_TRANSCODE_MAX = 80 * 1024 * 1024
+
+
+def _tg_compat(path: str, tmp: str) -> str:
+    """Facebook serves its renditions as HE-AAC audio (mp4a.40.5), often with VP9 video. A file in that
+    shape reaches the user through Telegram with the video playing and no sound (reported 2026-12-25),
+    while X/YouTube deliveries (AAC-LC) are fine. Re-encode the audio to AAC-LC and the video to H.264
+    (only when it is not already H.264 and the file is small enough for the free CPU) so the file matches
+    what Telegram plays back reliably. Returns the path to send."""
+    info = _av_probe(path)
+    if not info["audio"]:
+        return path
+    video_ok = (info["video"] or "").startswith("h264")
+    audio_ok = info["audio"] == "aac" and (info["aprofile"] or "").upper() in ("LC", "")
+    if video_ok and audio_ok:
+        return path
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return path
+    copy_video = video_ok or size > TG_TRANSCODE_MAX
+    dst = os.path.join(tmp, "tg_fix.mp4")
+    cmd = ["ffmpeg", "-y", "-i", path]
+    cmd += ["-c:v", "copy"] if copy_video else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart", dst]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        log.warning("telegram compat transcode timed out")
+        return path
+    if r.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) < 1024:
+        log.warning("telegram compat transcode failed: %s", (r.stderr or b"")[-300:])
+        return path
+    after = _av_probe(dst)
+    if not after["audio"]:
+        log.warning("telegram compat produced no audio stream, keeping the original")
+        return path
+    log.info("telegram compat: %s/%s %sdB -> %s/%s %sdB",
+             info["video"], info["audio"], info["mean_db"], after["video"], after["audio"], after["mean_db"])
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return dst
+
+
 GOFILE_URL = "https://upload.gofile.io/uploadfile"
 LINK_MAX_BYTES = 1250 * 1024 * 1024  # hard ceiling for the link fallback; the real limit also depends on free disk
 
@@ -829,6 +908,8 @@ def download_and_prepare(url: str) -> tuple[str | None, str | None]:
         if not files:
             return None, "fail"
         path = max(files, key=os.path.getsize)
+        if not YT_RE.search(url):  # YouTube is already avc1+m4a; every other site goes through the compat check
+            path = _tg_compat(path, tmp)
         return fit_or_link(path, tmp)
     except Exception:
         log.exception("download failed for %s", url)
@@ -1105,6 +1186,10 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
     _record(True, platform)
     _t_send = _time.time()
     log.info("timing: download+prepare %.1fs (%s)", _t_send - _t_dl, platform)
+    _ai = _av_probe(path)
+    log.info("delivery: %s | %s | %s/%s(%s) %sdB | %.1fMB",
+             platform, supported, _ai["video"], _ai["audio"], _ai["aprofile"], _ai["mean_db"],
+             os.path.getsize(path) / 1048576)
     try:
         if USE_LOCAL_API:
             await update.message.reply_video(video=pathlib.Path(path), supports_streaming=True)
@@ -1129,6 +1214,34 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 
+SELFTEST_MAX_SECS = 600          # 10 minutes
+SELFTEST_MAX_BYTES = 200 * 1024 * 1024  # 200MB: a selftest must never fill /tmp again
+
+
+def _selftest_guard(url: str) -> str | None:
+    """Refuse a selftest download that is longer or bigger than the free disk can take.
+    Returns a reason string to refuse, or None to proceed."""
+    if not SUPPORTED.search(url):
+        return None
+    o = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+         "socket_timeout": 20, "retries": 1, "extractor_retries": 1}
+    try:
+        with yt_dlp.YoutubeDL(o) as ydl:
+            info = ydl.extract_info(url, download=False, process=False)
+    except Exception as e:
+        log.info("selftest guard: could not pre-check %s (%s), proceeding", url, str(e)[:100])
+        return None
+    dur = info.get("duration") or 0
+    if dur and dur > SELFTEST_MAX_SECS:
+        return "duration %ss > %ss" % (int(dur), SELFTEST_MAX_SECS)
+    best = 0
+    for f in (info.get("formats") or []):
+        best = max(best, f.get("filesize") or f.get("filesize_approx") or 0)
+    if best and best > SELFTEST_MAX_BYTES:
+        return "size ~%dMB > %dMB" % (best // 1048576, SELFTEST_MAX_BYTES // 1048576)
+    return None
+
+
 def run_health_server() -> None:
     port = int(os.environ.get("PORT") or os.environ.get("HEALTH_PORT") or "0")
     if not port:
@@ -1149,7 +1262,10 @@ def run_health_server() -> None:
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 u = (q.get("u") or [""])[0]
                 res = {"url": u}
-                if SUPPORTED.search(u):
+                _refused = _selftest_guard(u)
+                if _refused:
+                    res.update({"err": "selftest_refused", "guard": _refused})
+                elif SUPPORTED.search(u):
                     t0 = _time.time()
                     path = None
                     if YT_POST_RE.search(u):
@@ -1172,7 +1288,11 @@ def run_health_server() -> None:
                                                             capture_output=True, text=True, timeout=30).stdout.split()
                         except Exception:
                             pass
+                        _ai = _av_probe(path)
+                        res["codecs"] = {"video": _ai["video"], "audio": _ai["audio"],
+                                         "aprofile": _ai["aprofile"], "mean_db": _ai["mean_db"]}
                         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+                    _sweep_tmp(900)
                 body = _json.dumps(res).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
